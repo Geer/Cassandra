@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, List, Optional, Sequence
 
 from openjarvis.core.events import EventType, get_event_bus
 from openjarvis.core.types import Message, Role
-from openjarvis.memory.store import RECALLABLE_TRUST_TIERS
+from openjarvis.memory.store import (
+    RECALLABLE_TRUST_TIERS,
+    fact_is_recallable,
+    validate_trust_policy,
+)
 from openjarvis.tools.storage._stubs import MemoryBackend, RetrievalResult
 
 if TYPE_CHECKING:
@@ -23,6 +27,7 @@ class ContextConfig:
     top_k: int = 5
     min_score: float = 0.0
     max_context_tokens: int = 2048
+    trust_policy: str = "automatic"
 
 
 def _count_tokens(text: str) -> int:
@@ -30,9 +35,11 @@ def _count_tokens(text: str) -> int:
     return len(text.split())
 
 
-def _trusted_facts(facts: Sequence[Fact]) -> List[Fact]:
+def _trusted_facts(
+    facts: Sequence[Fact], trust_policy: str = "automatic"
+) -> List[Fact]:
     """Return only facts explicitly safe for model-facing recall."""
-    return [fact for fact in facts if bool(getattr(fact, "trusted_for_recall", True))]
+    return [fact for fact in facts if fact_is_recallable(fact, trust_policy)]
 
 
 def _result_trusted_for_recall(result: RetrievalResult) -> bool:
@@ -83,12 +90,14 @@ def format_context(results: List[RetrievalResult]) -> str:
 def build_context_message(
     results: List[RetrievalResult],
     facts: Sequence[Fact] = (),
+    *,
+    trust_policy: str = "automatic",
 ) -> Message:
     """Create a system message with formatted context."""
     # Defensive filtering here protects direct callers as well as the normal
     # inject_context() path. Quarantined facts must never become instructions
     # merely because a caller skipped the budget-selection helper.
-    facts = _trusted_facts(facts)
+    facts = _trusted_facts(facts, trust_policy)
     results = _trusted_results(results)
     sections = []
     if facts:
@@ -172,6 +181,7 @@ def inject_context(
     cfg = config or ContextConfig()
     if not cfg.enabled:
         return messages
+    trust_policy = validate_trust_policy(cfg.trust_policy)
 
     results = backend.retrieve(query, top_k=cfg.top_k) if backend is not None else []
 
@@ -191,7 +201,7 @@ def inject_context(
         fact_budget //= 2
     selected_facts: List[Fact] = []
     total_tokens = 0
-    for fact in reversed(_trusted_facts(facts)):
+    for fact in reversed(_trusted_facts(facts, trust_policy)):
         tokens = _count_tokens(fact.text)
         if total_tokens + tokens > fact_budget:
             continue
@@ -233,7 +243,9 @@ def inject_context(
     )
 
     # Build context message and prepend
-    ctx_msg = build_context_message(truncated, selected_facts)
+    ctx_msg = build_context_message(
+        truncated, selected_facts, trust_policy=trust_policy
+    )
     return _merge_context_message(messages, ctx_msg)
 
 
