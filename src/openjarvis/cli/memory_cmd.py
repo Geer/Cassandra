@@ -12,6 +12,13 @@ from rich.table import Table
 
 from openjarvis.core.config import load_config
 from openjarvis.core.registry import MemoryRegistry
+from openjarvis.memory.store import (
+    TRUST_PENDING,
+    TRUST_UNTRUSTED,
+    fact_is_recallable,
+    fact_store_supports_trust_metadata,
+    validate_trust_policy,
+)
 from openjarvis.tools.storage.chunking import ChunkConfig
 from openjarvis.tools.storage.ingest import ingest_path
 
@@ -191,17 +198,24 @@ def search(
     console.print(table)
 
 
-def _get_fact_store():
+def _get_fact_store(config=None):
     """Instantiate the automatic-memory fact store from config."""
     from openjarvis.memory.store import create_fact_store
 
-    config = load_config()
+    config = config or load_config()
     mem = config.memory
-    return create_fact_store(
+    store = create_fact_store(
         getattr(mem, "backend", "local"),
         path=getattr(mem, "facts_path", "~/.openjarvis/memory_facts.jsonl"),
         max_facts=getattr(mem, "max_facts", 1000),
     )
+    policy = validate_trust_policy(getattr(mem, "trust_policy", "automatic"))
+    if policy == "review_required" and not fact_store_supports_trust_metadata(store):
+        raise click.ClickException(
+            "memory trust_policy='review_required' requires a FactStore "
+            "that explicitly supports trust metadata"
+        )
+    return store
 
 
 @memory.command(name="list")
@@ -209,7 +223,9 @@ def list_facts() -> None:
     """List durable facts captured by the automatic memory service."""
     console = Console()
 
-    store = _get_fact_store()
+    config = load_config()
+    policy = validate_trust_policy(config.memory.trust_policy)
+    store = _get_fact_store(config)
     facts = store.list()
     if not facts:
         console.print("[yellow]No memory facts stored yet.[/yellow]")
@@ -220,22 +236,43 @@ def list_facts() -> None:
     table.add_column("Fact")
     table.add_column("Source", style="cyan")
     table.add_column("Trust")
+    any_pending = False
     any_quarantined = False
     for i, fact in enumerate(facts, 1):
-        quarantined = not fact.trusted_for_recall
-        any_quarantined = any_quarantined or quarantined
-        trust_disp = (
-            "[red]⚠ quarantined[/red]"
-            if quarantined
-            else f"[green]{fact.trust or 'legacy'}[/green]"
-        )
+        if fact.trust == TRUST_PENDING:
+            any_pending = True
+            trust_disp = "[yellow]pending review[/yellow]"
+        elif fact.trust == TRUST_UNTRUSTED:
+            any_quarantined = True
+            trust_disp = "[red]⚠ quarantined[/red]"
+        elif fact_is_recallable(fact, policy):
+            trust_disp = f"[green]{fact.trust or 'legacy (automatic)'}[/green]"
+        elif fact.trust == "":
+            trust_disp = "[yellow]legacy; approval required[/yellow]"
+        elif fact.trust == "auto":
+            trust_disp = "[yellow]auto; approval required[/yellow]"
+        else:
+            trust_disp = "[red]⚠ unavailable[/red]"
         table.add_row(str(i), fact.text, fact.source or "-", trust_disp)
+
     console.print(table)
+
+    if any_pending:
+        console.print(
+            "[yellow]pending review[/yellow] facts are excluded from model "
+            "recall until you review and approve them with "
+            "[bold]jarvis memory trust <#>[/bold]."
+        )
+    if policy == "review_required":
+        console.print(
+            "[yellow]review_required[/yellow] allows only explicitly trusted "
+            "facts into model recall; auto and legacy facts need approval."
+        )
     if any_quarantined:
         console.print(
-            "[red]⚠ quarantined[/red] facts are retained for audit but excluded "
-            "from model recall because they may contain hostile input. Review "
-            "one and run [bold]jarvis memory trust <#>[/bold] to allow recall."
+            "[red]⚠ quarantined[/red] facts are excluded from model recall "
+            "because they may contain hostile input. Review carefully before "
+            "approving with [bold]jarvis memory trust <#>[/bold]."
         )
 
 
@@ -249,7 +286,9 @@ def trust_fact(index: int) -> None:
     """
     console = Console()
 
-    store = _get_fact_store()
+    config = load_config()
+    policy = validate_trust_policy(config.memory.trust_policy)
+    store = _get_fact_store(config)
     facts = store.list()
     if not 1 <= index <= len(facts):
         console.print(
@@ -259,7 +298,7 @@ def trust_fact(index: int) -> None:
         raise SystemExit(1)
 
     fact = facts[index - 1]
-    if fact.trusted_for_recall:
+    if fact_is_recallable(fact, policy):
         console.print(f"[yellow]Fact #{index} is already recallable.[/yellow]")
         return
     if not store.promote_reviewed(index - 1, fact.text):

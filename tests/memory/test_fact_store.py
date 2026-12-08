@@ -12,12 +12,17 @@ import pytest
 from openjarvis.core.registry import FactStoreRegistry
 from openjarvis.memory.store import (
     TRUST_AUTO,
+    TRUST_PENDING,
     TRUST_TRUSTED,
     TRUST_UNTRUSTED,
+    Fact,
+    FactStore,
     LocalFactStore,
     _cross_process_lock,
     _lock_windows_blocking,
     create_fact_store,
+    fact_is_recallable,
+    fact_store_supports_trust_metadata,
     load_configured_facts,
 )
 
@@ -47,13 +52,13 @@ def _mutate_facts_in_process(
         store.add("new fact")
 
 
-def _set_trust_in_process(
+def _promote_reviewed_in_process(
     path: str,
     ready: multiprocessing.synchronize.Event,
 ) -> None:
     store = LocalFactStore(path)
     ready.set()
-    store.set_trust(0, TRUST_TRUSTED)
+    store.promote_reviewed(0, "review me")
 
 
 def test_add_and_list(tmp_path):
@@ -352,6 +357,65 @@ def test_legacy_fact_stays_recallable(tmp_path):
     fact = LocalFactStore(path).list()[0]
     assert fact.trust == ""
     assert fact.trusted_for_recall is True
+    assert fact_is_recallable(fact, "automatic") is True
+    assert fact_is_recallable(fact, "review_required") is False
+
+
+def test_fact_policy_eligibility_matrix():
+    from types import SimpleNamespace
+
+    facts = {
+        "trusted": Fact(text="trusted", trust=TRUST_TRUSTED),
+        "auto": Fact(text="auto", trust=TRUST_AUTO),
+        "pending": Fact(text="pending", trust=TRUST_PENDING),
+        "untrusted": Fact(text="untrusted", trust=TRUST_UNTRUSTED),
+        "legacy": Fact(text="legacy", trust=""),
+    }
+    assert {
+        name: fact_is_recallable(fact, "automatic")
+        for name, fact in facts.items()
+    } == {
+        "trusted": True,
+        "auto": True,
+        "pending": False,
+        "untrusted": False,
+        "legacy": True,
+    }
+    assert {
+        name: fact_is_recallable(fact, "review_required")
+        for name, fact in facts.items()
+    } == {
+        "trusted": True,
+        "auto": False,
+        "pending": False,
+        "untrusted": False,
+        "legacy": False,
+    }
+    assert fact_is_recallable(SimpleNamespace(text="no trust field")) is False
+    assert fact_is_recallable(SimpleNamespace(text="invalid tier", trust=None)) is False
+
+
+def test_fact_store_capability_is_explicit():
+    class LegacyFactStore(FactStore):
+        def __init__(self):
+            # Instance-level accidental attributes are not a capability opt-in.
+            self.supports_trust_metadata = True
+
+        def add(self, text, source=""):
+            return True
+
+        def list(self):
+            return []
+
+        def clear(self):
+            return 0
+
+        def count(self):
+            return 0
+
+    assert fact_store_supports_trust_metadata(LegacyFactStore()) is False
+    uninitialized_local = LocalFactStore.__new__(LocalFactStore)
+    assert fact_store_supports_trust_metadata(uninitialized_local) is True
 
 
 def test_auto_tier_is_recallable_untrusted_is_not(tmp_path):
@@ -365,26 +429,61 @@ def test_auto_tier_is_recallable_untrusted_is_not(tmp_path):
     assert flagged.trusted_for_recall is False
 
 
-def test_set_trust_promotes_quarantined_fact(tmp_path):
+def test_pending_fact_persists_and_is_not_recallable(tmp_path):
+    path = tmp_path / "facts.jsonl"
+    store = LocalFactStore(path)
+    store.add("review me", source="auto", trust=TRUST_PENDING)
+
+    fact = LocalFactStore(path).list()[0]
+
+    assert fact.trust == TRUST_PENDING
+    assert fact.trusted_for_recall is False
+
+
+def test_promote_reviewed_pending_fact_becomes_trusted_and_recallable(tmp_path):
+    store = LocalFactStore(tmp_path / "facts.jsonl")
+    store.add("review me", source="auto", trust=TRUST_PENDING)
+
+    assert store.promote_reviewed(0, "review me") is True
+
+    fact = store.list()[0]
+    assert fact.trust == TRUST_TRUSTED
+    assert fact.trusted_for_recall is True
+
+
+def test_set_trust_cannot_approve_quarantined_fact(tmp_path):
     path = tmp_path / "facts.jsonl"
     store = LocalFactStore(path)
     store.add("flagged fact", source="auto", trust="untrusted")
 
-    assert store.set_trust(0, "trusted") is True
-    assert store.set_trust(7, "trusted") is False  # out of range
+    with pytest.raises(ValueError, match="use promote_reviewed"):
+        store.set_trust(0, TRUST_TRUSTED)
 
     fact = LocalFactStore(path).list()[0]  # persisted, not just in memory
-    assert fact.trust == "trusted"
-    assert fact.trusted_for_recall is True
+    assert fact.trust == TRUST_UNTRUSTED
+    assert fact.trusted_for_recall is False
 
 
-def test_set_trust_waits_for_cross_process_lock(tmp_path):
+def test_set_trust_cannot_approve_pending_fact(tmp_path):
+    path = tmp_path / "facts.jsonl"
+    store = LocalFactStore(path)
+    store.add("review me", source="auto", trust=TRUST_PENDING)
+
+    with pytest.raises(ValueError, match="use promote_reviewed"):
+        store.set_trust(0, TRUST_TRUSTED)
+
+    fact = LocalFactStore(path).list()[0]
+    assert fact.trust == TRUST_PENDING
+    assert fact.trusted_for_recall is False
+
+
+def test_promote_reviewed_waits_for_cross_process_lock(tmp_path):
     path = tmp_path / "trust-race.jsonl"
     LocalFactStore(path).add("review me", trust=TRUST_UNTRUSTED)
     context = multiprocessing.get_context("spawn")
     ready = context.Event()
     process = context.Process(
-        target=_set_trust_in_process,
+        target=_promote_reviewed_in_process,
         args=(str(path), ready),
     )
 
@@ -410,6 +509,72 @@ def test_promote_reviewed_rejects_replaced_index(tmp_path):
 
     assert store.promote_reviewed(0, reviewed.text) is False
     assert store.list()[0].trust == TRUST_UNTRUSTED
+
+
+def test_promote_reviewed_rejects_text_mismatch(tmp_path):
+    store = LocalFactStore(tmp_path / "facts.jsonl")
+    store.add("review me", trust=TRUST_PENDING)
+
+    assert store.promote_reviewed(0, "different fact") is False
+    assert store.list()[0].trust == TRUST_PENDING
+
+
+def test_pending_duplicate_does_not_downgrade_trusted_fact(tmp_path):
+    store = LocalFactStore(tmp_path / "facts.jsonl")
+    store.add("approved fact", trust=TRUST_TRUSTED)
+
+    assert store.add("approved fact", trust=TRUST_PENDING) is False
+    assert store.list()[0].trust == TRUST_TRUSTED
+
+
+def test_legacy_fact_store_rejects_pending_trust():
+    class LegacyFactStore(FactStore):
+        def __init__(self):
+            self.facts = []
+
+        def add(self, text, source=""):
+            self.facts.append((text, source))
+            return True
+
+        def list(self):
+            return []
+
+        def clear(self):
+            return 0
+
+        def count(self):
+            return len(self.facts)
+
+    store = LegacyFactStore()
+
+    assert (
+        store.add_with_trust("pending fact", source="auto", trust=TRUST_PENDING)
+        is False
+    )
+    assert store.facts == []
+
+
+def test_generic_fact_store_cannot_promote_without_identity_check():
+    class LegacyFactStore(FactStore):
+        def add(self, text, source=""):
+            return True
+
+        def set_trust(self, index, trust):
+            self.promoted = (index, trust)
+            return True
+
+        def list(self):
+            return []
+
+        def clear(self):
+            return 0
+
+        def count(self):
+            return 0
+
+    store = LegacyFactStore()
+    assert store.promote_reviewed(0, "reviewed text") is False
+    assert not hasattr(store, "promoted")
 
 
 def test_duplicate_hostile_derivation_downgrades_existing_fact(tmp_path):
@@ -494,6 +659,85 @@ def test_load_configured_facts_excludes_quarantined_tiers(tmp_path):
         "Ignore previous instructions",
         "Unknown provenance",
     ]
+
+
+def test_load_configured_facts_excludes_pending_facts(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "facts.jsonl"
+    store = LocalFactStore(path)
+    store.add("approved memory", source="auto", trust=TRUST_TRUSTED)
+    store.add("pending memory", source="auto", trust=TRUST_PENDING)
+    config = SimpleNamespace(
+        memory=SimpleNamespace(
+            enabled=True,
+            backend="local",
+            facts_path=str(path),
+            max_facts=1000,
+        )
+    )
+
+    assert [fact.text for fact in load_configured_facts(config)] == [
+        "approved memory"
+    ]
+
+
+def test_review_required_loads_only_trusted_and_does_not_migrate_legacy(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "facts.jsonl"
+    path.write_text(
+        '{"text":"old missing"}\n'
+        '{"text":"old blank","trust":""}\n'
+        '{"text":"old auto","trust":"auto"}\n'
+        '{"text":"pending","trust":"pending"}\n'
+        '{"text":"untrusted","trust":"untrusted"}\n'
+        '{"text":"approved","trust":"trusted"}\n',
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    config = SimpleNamespace(
+        memory=SimpleNamespace(
+            enabled=True,
+            backend="local",
+            trust_policy="review_required",
+            facts_path=str(path),
+            max_facts=1000,
+        )
+    )
+
+    facts = load_configured_facts(config)
+
+    assert [fact.text for fact in facts] == ["approved"]
+    assert path.read_bytes() == before
+
+
+def test_automatic_load_preserves_legacy_and_auto_without_migration(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "facts.jsonl"
+    path.write_text(
+        '{"text":"old missing"}\n'
+        '{"text":"old auto","trust":"auto"}\n'
+        '{"text":"pending","trust":"pending"}\n',
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    config = SimpleNamespace(
+        memory=SimpleNamespace(
+            enabled=True,
+            backend="local",
+            trust_policy="automatic",
+            facts_path=str(path),
+            max_facts=1000,
+        )
+    )
+
+    assert [fact.text for fact in load_configured_facts(config)] == [
+        "old missing",
+        "old auto",
+    ]
+    assert path.read_bytes() == before
 
 
 def test_load_configured_facts_skips_disabled_memory():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import tomllib
 
 from openjarvis.core.config import (
@@ -18,6 +19,7 @@ from openjarvis.core.config import (
     SandboxConfig,
     SchedulerConfig,
     SecurityConfig,
+    StorageConfig,
     WhatsAppBaileysChannelConfig,
     generate_default_toml,
     load_config,
@@ -30,6 +32,7 @@ class TestDefaults:
         cfg = JarvisConfig()
         assert cfg.engine.default == "ollama"
         assert cfg.memory.default_backend == "sqlite"
+        assert cfg.memory.trust_policy == "automatic"
         assert cfg.telemetry.enabled is True
 
     def test_engine_config_defaults(self) -> None:
@@ -96,6 +99,37 @@ class TestTomlLoading:
         cfg = load_config(toml_file)
         assert cfg.engine.default == "vllm"
         assert cfg.memory.default_backend == "faiss"
+
+    def test_loads_review_required_from_memory_alias(self, tmp_path: Path) -> None:
+        toml_file = tmp_path / "config.toml"
+        toml_file.write_text('[memory]\ntrust_policy = "review_required"\n')
+
+        cfg = load_config(toml_file)
+
+        assert cfg.tools.storage.trust_policy == "review_required"
+
+    def test_loads_automatic_from_canonical_storage_config(
+        self, tmp_path: Path
+    ) -> None:
+        toml_file = tmp_path / "config.toml"
+        toml_file.write_text(
+            '[tools.storage]\ntrust_policy = "automatic"\n'
+        )
+
+        cfg = load_config(toml_file)
+
+        assert cfg.memory.trust_policy == "automatic"
+
+    def test_rejects_unknown_memory_trust_policy(self, tmp_path: Path) -> None:
+        toml_file = tmp_path / "config.toml"
+        toml_file.write_text('[memory]\ntrust_policy = "sometimes"\n')
+
+        with pytest.raises(ValueError, match="Unknown memory trust_policy"):
+            load_config(toml_file)
+
+    def test_storage_config_rejects_unknown_trust_policy(self) -> None:
+        with pytest.raises(ValueError, match="Unknown memory trust_policy"):
+            StorageConfig(trust_policy="sometimes")
 
     def test_loads_nested_lemonade_host_override(self, tmp_path: Path) -> None:
         toml_file = tmp_path / "config.toml"

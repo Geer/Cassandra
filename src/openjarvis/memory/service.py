@@ -24,10 +24,14 @@ from openjarvis.core.events import Event, EventBus, EventType
 from openjarvis.memory.extractor import FactExtractor
 from openjarvis.memory.store import (
     TRUST_AUTO,
+    TRUST_PENDING,
     TRUST_UNTRUSTED,
     Fact,
     FactStore,
     create_fact_store,
+    fact_is_recallable,
+    fact_store_supports_trust_metadata,
+    validate_trust_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,7 +54,17 @@ class MemoryService:
         event_bus: EventBus | None = None,
         scanner: Any = None,
         max_queue: int = 256,
+        trust_policy: str = "automatic",
     ) -> None:
+        self._trust_policy = validate_trust_policy(trust_policy)
+        if (
+            self._trust_policy == "review_required"
+            and not fact_store_supports_trust_metadata(store)
+        ):
+            raise ValueError(
+                "memory trust_policy='review_required' requires a FactStore "
+                "that explicitly supports trust metadata"
+            )
         self._store = store
         self._extractor = extractor
         self._event_bus = event_bus
@@ -218,19 +232,25 @@ class MemoryService:
             # from "nothing to extract" in the logs.
             logger.info("Memory extraction skipped: injection detected in exchange")
             return
-        facts = self._extractor.extract(user_text, assistant_text)
+        facts = self._extractor.extract(user_text)
         if not facts:
             return
-        # Provenance is per fact, not per exchange: a fact whose own text trips
-        # the scanner is quarantined (stored for audit, filtered out of every
-        # model-facing path), while clean facts stay recallable — otherwise
-        # tagging everything "untrusted" would make automatic memory write-only.
+        # Provenance is per fact, not per exchange. The configured policy
+        # controls clean facts; scanner-flagged facts are always quarantined.
         clean: List[str] = []
         quarantined: List[str] = []
         for fact in facts:
             target = quarantined if self._flagged(self._scan(fact)) else clean
             target.append(fact)
-        stored = self._store.add_many_with_trust(clean, source="auto", trust=TRUST_AUTO)
+        stored = self._store.add_many_with_trust(
+            clean,
+            source="auto",
+            trust=(
+                TRUST_PENDING
+                if self._trust_policy == "review_required"
+                else TRUST_AUTO
+            ),
+        )
         if quarantined:
             stored += self._store.add_many_with_trust(
                 quarantined, source="auto", trust=TRUST_UNTRUSTED
@@ -245,6 +265,15 @@ class MemoryService:
     # -- store passthroughs -------------------------------------------------
 
     def list_facts(self) -> List[Fact]:
+        """Return only facts eligible for model-facing recall."""
+        return [
+            fact
+            for fact in self._store.list()
+            if fact_is_recallable(fact, self._trust_policy)
+        ]
+
+    def list_all_facts(self) -> List[Fact]:
+        """Return every stored fact for explicit audit and review workflows."""
         return self._store.list()
 
     def clear_facts(self) -> int:
@@ -275,6 +304,18 @@ def build_memory_service(
     mem = getattr(config, "memory", None)
     if mem is None or not getattr(mem, "enabled", False):
         return None
+
+    policy = validate_trust_policy(getattr(mem, "trust_policy", "automatic"))
+    store = create_fact_store(
+        getattr(mem, "backend", "local"),
+        path=getattr(mem, "facts_path", None),
+        max_facts=getattr(mem, "max_facts", 1000),
+    )
+    if policy == "review_required" and not fact_store_supports_trust_metadata(store):
+        raise ValueError(
+            "memory trust_policy='review_required' requires a FactStore "
+            "that explicitly supports trust metadata"
+        )
     if engine is None:
         return None
 
@@ -283,14 +324,13 @@ def build_memory_service(
         logger.debug("Memory service disabled: no extraction model available")
         return None
 
-    store = create_fact_store(
-        getattr(mem, "backend", "local"),
-        path=getattr(mem, "facts_path", None),
-        max_facts=getattr(mem, "max_facts", 1000),
-    )
     extractor = FactExtractor(engine, model)
     return MemoryService(
-        store, extractor, event_bus=event_bus, scanner=_build_scanner()
+        store,
+        extractor,
+        event_bus=event_bus,
+        scanner=_build_scanner(),
+        trust_policy=policy,
     )
 
 

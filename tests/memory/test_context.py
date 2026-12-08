@@ -9,6 +9,7 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Message, Role
 from openjarvis.memory.store import (
     TRUST_AUTO,
+    TRUST_PENDING,
     TRUST_TRUSTED,
     TRUST_UNTRUSTED,
     Fact,
@@ -201,6 +202,70 @@ def test_inject_context_never_surfaces_quarantined_facts():
     assert "User likes jazz" in augmented[0].content
     assert hostile not in augmented[0].content
     assert "Unknown provenance" not in augmented[0].content
+
+
+def test_inject_context_excludes_pending_facts():
+    messages = [Message(role=Role.USER, content="What do you remember?")]
+    facts = [Fact(text="Pending memory", source="auto", trust=TRUST_PENDING)]
+
+    augmented = inject_context("remember", messages, None, facts=facts)
+
+    assert augmented is messages
+
+
+def test_build_context_message_excludes_pending_facts():
+    pending = Fact(text="Pending memory", trust=TRUST_PENDING)
+
+    message = build_context_message([], [pending])
+
+    assert "Pending memory" not in message.content
+
+
+def test_inject_context_includes_trusted_facts():
+    messages = [Message(role=Role.USER, content="What do you remember?")]
+    facts = [Fact(text="Approved memory", trust=TRUST_TRUSTED)]
+
+    augmented = inject_context("remember", messages, None, facts=facts)
+
+    assert "Approved memory" in augmented[0].content
+
+
+def test_review_required_context_includes_only_explicitly_trusted_facts():
+    messages = [Message(role=Role.USER, content="What do you remember?")]
+    facts = [
+        Fact(text="Approved memory", trust=TRUST_TRUSTED),
+        Fact(text="Auto memory", trust=TRUST_AUTO),
+        Fact(text="Legacy memory", trust=""),
+        Fact(text="Pending memory", trust=TRUST_PENDING),
+        Fact(text="Untrusted memory", trust=TRUST_UNTRUSTED),
+    ]
+
+    augmented = inject_context(
+        "remember",
+        messages,
+        None,
+        config=ContextConfig(trust_policy="review_required"),
+        facts=facts,
+    )
+
+    assert "Approved memory" in augmented[0].content
+    for excluded in (
+        "Auto memory",
+        "Legacy memory",
+        "Pending memory",
+        "Untrusted memory",
+    ):
+        assert excluded not in augmented[0].content
+
+
+def test_context_fails_closed_for_fact_without_verifiable_trust():
+    messages = [Message(role=Role.USER, content="What do you remember?")]
+    fact_without_trust = type("UnknownFact", (), {"text": "unverified"})()
+
+    assert inject_context(
+        "remember", messages, None, facts=[fact_without_trust]
+    ) is messages
+    assert "unverified" not in build_context_message([], [fact_without_trust]).content
 
 
 def test_only_quarantined_facts_leave_prompt_unchanged():

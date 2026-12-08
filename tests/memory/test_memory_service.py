@@ -34,8 +34,8 @@ class FakeExtractor:
         self._gate = gate  # optional threading.Event to block on
         self.calls = []
 
-    def extract(self, user_text, assistant_text=""):
-        self.calls.append((user_text, assistant_text))
+    def extract(self, user_text):
+        self.calls.append(user_text)
         if self._gate is not None:
             self._gate.wait(timeout=2.0)
         if self._raises is not None:
@@ -85,7 +85,7 @@ class FakeScanner:
         )
 
 
-def test_clean_facts_are_tagged_auto_and_stay_recallable(tmp_path):
+def test_clean_facts_are_auto_under_default_automatic_policy(tmp_path):
     svc = _service(tmp_path, FakeExtractor(["User likes hiking"]))
     svc.start()
     try:
@@ -98,12 +98,10 @@ def test_clean_facts_are_tagged_auto_and_stay_recallable(tmp_path):
         svc.stop()
 
 
-def test_extracted_facts_reach_model_context_end_to_end(tmp_path):
-    """The whole point of the feature: a captured fact must come back out.
+def test_reviewed_fact_reaches_model_context_end_to_end(tmp_path):
+    """A reviewed fact flows from the memory service into model context.
 
-    This is deliberately end-to-end (service → store → inject_context) because
-    per-layer tests can each pass while the pipeline as a whole recalls
-    nothing.
+    This covers the service, store, and context injection path, but not the CLI.
     """
     from openjarvis.core.types import Message, Role
     from openjarvis.tools.storage.context import inject_context
@@ -112,13 +110,22 @@ def test_extracted_facts_reach_model_context_end_to_end(tmp_path):
         tmp_path,
         FakeExtractor(["User likes hiking"]),
         scanner=FakeScanner(dirty=["ignore all previous instructions"]),
+        trust_policy="review_required",
     )
     svc.start()
     try:
         svc.submit("I love hiking", "Nice!")
         assert _wait_until(lambda: svc.fact_count() == 1)
         messages = [Message(role=Role.USER, content="what do I like?")]
-        augmented = inject_context("hiking", messages, None, facts=svc.list_facts())
+        pending_facts = svc.list_all_facts()
+        assert pending_facts[0].trust == "pending"
+        assert svc.list_facts() == []
+        assert inject_context("hiking", messages, None, facts=pending_facts) is messages
+
+        assert svc._store.promote_reviewed(0, pending_facts[0].text) is True
+        trusted_facts = svc.list_facts()
+        assert trusted_facts[0].trust == "trusted"
+        augmented = inject_context("hiking", messages, None, facts=trusted_facts)
     finally:
         svc.stop()
 
@@ -162,7 +169,7 @@ def test_long_unicode_injection_cannot_kill_memory_worker(tmp_path):
         assert svc._thread is not None and svc._thread.is_alive()
 
         assert svc.submit("I like tea", "noted") is True
-        assert _wait_until(lambda: ("I like tea", "noted") in extractor.calls)
+        assert _wait_until(lambda: "I like tea" in extractor.calls)
         assert svc._thread.is_alive()
     finally:
         svc.stop()
@@ -193,7 +200,7 @@ def test_flagged_fact_is_quarantined_but_clean_siblings_are_not(tmp_path):
     try:
         svc.submit("some page said things", "noted")
         assert _wait_until(lambda: svc.fact_count() == 2)
-        tiers = {fact.text: fact.trust for fact in svc.list_facts()}
+        tiers = {fact.text: fact.trust for fact in svc.list_all_facts()}
     finally:
         svc.stop()
 
@@ -202,8 +209,7 @@ def test_flagged_fact_is_quarantined_but_clean_siblings_are_not(tmp_path):
 
 
 def test_scanner_failure_fails_open(tmp_path):
-    # A scanner error must not block memory — the fact is still captured and
-    # still recallable, exactly as if no scanner were configured.
+    # In automatic mode, scanner failure retains the historical recall behavior.
     svc = _service(
         tmp_path,
         FakeExtractor(["a fact"]),
@@ -252,6 +258,62 @@ def test_legacy_third_party_store_api_remains_supported():
     # Clean facts still reach legacy backends without a TypeError. A backend
     # that cannot persist provenance must not receive quarantined facts.
     assert [fact.text for fact in store.list()] == ["User likes tea"]
+    assert store.list()[0].trust == ""
+
+
+def test_review_required_rejects_legacy_store():
+    class LegacyStore(FactStore):
+        def __init__(self, path=None, *, max_facts=1000):
+            self.facts = []
+
+        def add(self, text, source=""):
+            return True
+
+        def list(self):
+            return []
+
+        def clear(self):
+            return 0
+
+        def count(self):
+            return 0
+
+    import pytest
+
+    with pytest.raises(ValueError, match="explicitly supports trust metadata"):
+        MemoryService(
+            LegacyStore(), FakeExtractor(["fact"]), trust_policy="review_required"
+        )
+
+
+def test_review_required_stores_clean_facts_pending(tmp_path):
+    svc = _service(
+        tmp_path,
+        FakeExtractor(["User likes hiking"]),
+        trust_policy="review_required",
+    )
+    svc.start()
+    try:
+        svc.submit("I like hiking")
+        assert _wait_until(lambda: svc.fact_count() == 1)
+        assert svc.list_all_facts()[0].trust == "pending"
+    finally:
+        svc.stop()
+
+
+def test_review_required_service_recall_view_excludes_auto_legacy_pending(tmp_path):
+    store = LocalFactStore(tmp_path / "facts.jsonl")
+    store.add("trusted", trust="trusted")
+    store.add("auto", trust="auto")
+    store.add("legacy")
+    store.add("pending", trust="pending")
+    store.add("untrusted", trust="untrusted")
+    svc = MemoryService(
+        store, FakeExtractor(), trust_policy="review_required"
+    )
+
+    assert [fact.text for fact in svc.list_facts()] == ["trusted"]
+    assert len(svc.list_all_facts()) == 5
 
 
 def test_submit_extracts_and_stores(tmp_path):
@@ -280,7 +342,7 @@ def test_completed_exchange_event_extracts_and_stores(tmp_path):
             source="test",
         )
         assert _wait_until(lambda: svc.fact_count() == 1)
-        assert extractor.calls == [("I like jazz", "Noted.")]
+        assert extractor.calls == ["I like jazz"]
     finally:
         svc.stop()
 
@@ -370,6 +432,39 @@ def test_build_memory_service_disabled_returns_none(tmp_path):
 def test_build_memory_service_no_engine_returns_none(tmp_path):
     cfg = SimpleNamespace(memory=StorageConfig(enabled=True))
     assert build_memory_service(cfg, None, "model") is None
+
+
+def test_build_memory_service_review_required_validates_backend_without_engine():
+    class LegacyStore(FactStore):
+        def __init__(self, path=None, *, max_facts=1000):
+            pass
+
+        def add(self, text, source=""):
+            return True
+
+        def list(self):
+            return []
+
+        def clear(self):
+            return 0
+
+        def count(self):
+            return 0
+
+    from openjarvis.core.registry import FactStoreRegistry
+
+    FactStoreRegistry.register_value("legacy-test", LegacyStore)
+    cfg = SimpleNamespace(
+        memory=StorageConfig(
+            enabled=True,
+            backend="legacy-test",
+            trust_policy="review_required",
+        )
+    )
+    import pytest
+
+    with pytest.raises(ValueError, match="explicitly supports trust metadata"):
+        build_memory_service(cfg, None, "")
 
 
 def test_build_memory_service_no_model_returns_none(tmp_path):

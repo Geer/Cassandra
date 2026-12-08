@@ -8,6 +8,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from openjarvis.cli import cli
+from openjarvis.core.config import StorageConfig
 from openjarvis.core.registry import MemoryRegistry
 from openjarvis.memory.store import LocalFactStore
 from openjarvis.tools.storage.sqlite import SQLiteMemory
@@ -163,7 +164,7 @@ def _patch_fact_store(monkeypatch, tmp_path: Path) -> LocalFactStore:
     """Point ``jarvis memory list/clear`` at a temp fact store."""
     mod = importlib.import_module("openjarvis.cli.memory_cmd")
     store = LocalFactStore(tmp_path / "facts.jsonl")
-    monkeypatch.setattr(mod, "_get_fact_store", lambda: store)
+    monkeypatch.setattr(mod, "_get_fact_store", lambda config=None: store)
     return store
 
 
@@ -215,6 +216,46 @@ def test_memory_trust_promotes_a_quarantined_fact(tmp_path: Path, monkeypatch):
     assert result.exit_code == 0
     assert store.list()[0].trust == "trusted"
     assert store.list()[0].trusted_for_recall is True
+
+
+def test_memory_trust_approves_auto_fact_under_review_required(tmp_path, monkeypatch):
+    store = _patch_fact_store(monkeypatch, tmp_path)
+    store.add("historical auto fact", source="auto", trust="auto")
+
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    config = type(
+        "Config",
+        (),
+        {"memory": StorageConfig(trust_policy="review_required")},
+    )()
+    monkeypatch.setattr(mod, "load_config", lambda: config)
+
+    result = CliRunner().invoke(cli, ["memory", "trust", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert store.list()[0].trust == "trusted"
+    assert LocalFactStore(store.path).list()[0].trust == "trusted"
+
+
+def test_memory_list_marks_auto_and_legacy_excluded_in_review_mode(
+    tmp_path, monkeypatch
+):
+    store = _patch_fact_store(monkeypatch, tmp_path)
+    store.add("legacy fact")
+    store.add("automatic fact", trust="auto")
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    config = type(
+        "Config",
+        (),
+        {"memory": StorageConfig(trust_policy="review_required")},
+    )()
+    monkeypatch.setattr(mod, "load_config", lambda: config)
+
+    result = CliRunner().invoke(cli, ["memory", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "legacy; approval required" in result.output
+    assert "auto; approval required" in result.output
 
 
 def test_memory_trust_rejects_an_unknown_index(tmp_path: Path, monkeypatch):

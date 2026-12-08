@@ -972,11 +972,26 @@ class StorageConfig:
     # the background and persists them across sessions (see openjarvis.memory).
     enabled: bool = False  # start the memory service with serve/chat
     backend: str = "local"  # fact-store backend ("local" = on-disk JSONL)
+    trust_policy: str = "automatic"  # automatic or review_required
     extraction_model: str = ""  # model for fact extraction ("" = active model)
     max_facts: int = 1000  # cap on stored facts (oldest evicted past the cap)
     facts_path: str = field(
         default_factory=lambda: str(get_config_dir() / "memory_facts.jsonl")
     )
+
+    def __post_init__(self) -> None:
+        self.validate_trust_policy()
+
+    def validate_trust_policy(self) -> str:
+        """Normalize and validate the personal-fact trust policy."""
+        value = str(self.trust_policy or "").strip().lower()
+        if value not in {"automatic", "review_required"}:
+            raise ValueError(
+                f"Unknown memory trust_policy {self.trust_policy!r}; "
+                "expected 'automatic' or 'review_required'"
+            )
+        self.trust_policy = value
+        return value
 
 
 # Backward-compatibility alias
@@ -2159,6 +2174,10 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
 
         # Mining: dedicated parser for tagged-union submit_target
         cfg.mining = _parse_mining_section(data)
+
+    # TOML overlay happens after dataclass construction, so validate again
+    # before returning loaded configuration.
+    cfg.tools.storage.validate_trust_policy()
 
     # Apply profile even without a config file (in case defaults set one)
     if not config_path.exists() and cfg.security.profile:

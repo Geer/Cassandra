@@ -80,6 +80,8 @@ def _default_fact_path() -> Path:
 TRUST_AUTO = "auto"  # auto-extracted and scanner-clean → recallable
 TRUST_TRUSTED = "trusted"  # explicitly vouched for by the user
 TRUST_UNTRUSTED = "untrusted"  # scanner flagged the text → quarantined
+TRUST_PENDING = "pending"
+TRUST_POLICIES = frozenset({"automatic", "review_required"})
 
 # "" is the legacy on-disk value, written before provenance existed. It stays
 # recallable so upgrading does not silently erase a user's existing memory.
@@ -136,17 +138,42 @@ class Fact:
 
     @property
     def trusted_for_recall(self) -> bool:
-        """Whether this fact may be placed in model-facing context.
+        """Whether this fact is eligible under the historical automatic policy.
 
-        Only ``untrusted`` — the tier the memory service assigns when the
-        injection scanner flags a fact's own text — is withheld. Unknown
-        future tiers fail closed rather than silently becoming prompt input.
+        Policy-aware paths must use :func:`fact_is_recallable`; in particular,
+        ``auto`` and legacy rows are not eligible under ``review_required``.
         """
         return (self.trust or "").strip().lower() in _RECALLABLE_TIERS
 
 
+def validate_trust_policy(policy: str) -> str:
+    """Return a normalized supported fact trust policy."""
+    normalized = str(policy or "").strip().lower()
+    if normalized not in TRUST_POLICIES:
+        choices = ", ".join(sorted(TRUST_POLICIES))
+        raise ValueError(f"Unknown memory trust_policy {policy!r}; expected {choices}")
+    return normalized
+
+
+def fact_is_recallable(fact: Any, trust_policy: str = "automatic") -> bool:
+    """Apply policy-specific eligibility, failing closed on unverifiable facts."""
+    policy = validate_trust_policy(trust_policy)
+    if not hasattr(fact, "trust"):
+        return False
+    raw_tier = getattr(fact, "trust", None)
+    if not isinstance(raw_tier, str):
+        return False
+    tier = raw_tier.strip().lower()
+    if policy == "review_required":
+        return tier == TRUST_TRUSTED
+    return tier in {"", TRUST_AUTO, TRUST_TRUSTED}
+
+
 class FactStore(ABC):
     """Abstract persistent store for extracted memory facts."""
+
+    # Backends must opt in explicitly. Do not infer this from add/set methods.
+    supports_trust_metadata = False
 
     @abstractmethod
     def add(self, text: str, source: str = "") -> bool:
@@ -193,12 +220,11 @@ class FactStore(ABC):
     def promote_reviewed(self, index: int, expected_text: str) -> bool:
         """Promote the reviewed fact at *index* when it still matches.
 
-        The default preserves compatibility with third-party implementations;
-        stores with concurrent writers should override this with an atomic
-        identity check.
+        The base implementation cannot prove the reviewed identity atomically,
+        so it refuses approval. Implementations must provide that guarantee.
         """
-        del expected_text
-        return self.set_trust(index, TRUST_TRUSTED)
+        del index, expected_text
+        return False
 
     @abstractmethod
     def list(self) -> List[Fact]:
@@ -222,6 +248,8 @@ class LocalFactStore(FactStore):
     guarded by a lock, so concurrent ``add`` calls from the extraction worker
     and ``list``/``clear`` from the CLI never corrupt the file.
     """
+
+    supports_trust_metadata = True
 
     def __init__(
         self,
@@ -320,8 +348,8 @@ class LocalFactStore(FactStore):
                 # A later hostile derivation must be able to quarantine an
                 # older recallable copy. Never auto-promote in the opposite
                 # direction; promotion requires explicit human review.
-                if trust not in _RECALLABLE_TIERS and duplicate.trusted_for_recall:
-                    duplicate.trust = trust or TRUST_UNTRUSTED
+                if trust == TRUST_UNTRUSTED and duplicate.trust != TRUST_UNTRUSTED:
+                    duplicate.trust = TRUST_UNTRUSTED
                     self._flush()
                 return False  # dedupe
             self._facts.append(
@@ -340,9 +368,15 @@ class LocalFactStore(FactStore):
         return self.add(text, source=source, trust=trust)
 
     def set_trust(self, index: int, trust: str) -> bool:
+        """Set a non-recallable tier; approvals must use promote_reviewed()."""
         trust = (trust or "").strip().lower()
-        if trust not in {TRUST_AUTO, TRUST_TRUSTED, TRUST_UNTRUSTED}:
+        if trust not in {TRUST_AUTO, TRUST_TRUSTED, TRUST_UNTRUSTED, TRUST_PENDING}:
             raise ValueError(f"Unknown fact trust tier: {trust!r}")
+        if trust in {TRUST_AUTO, TRUST_TRUSTED}:
+            raise ValueError(
+                "Cannot make a fact recallable with set_trust(); "
+                "use promote_reviewed(index, expected_text)"
+            )
         with self._lock, _cross_process_lock(self._lock_path()):
             self._sync_from_disk_locked()
             if not 0 <= index < len(self._facts):
@@ -358,7 +392,7 @@ class LocalFactStore(FactStore):
             if not 0 <= index < len(self._facts):
                 return False
             fact = self._facts[index]
-            if fact.text != expected_text or fact.trusted_for_recall:
+            if fact.text != expected_text or fact.trust == TRUST_TRUSTED:
                 return False
             fact.trust = TRUST_TRUSTED
             self._flush()
@@ -432,6 +466,7 @@ def load_configured_facts(config: Any) -> List[Fact]:
     if memory is None or not getattr(memory, "enabled", False):
         return []
 
+    policy = validate_trust_policy(getattr(memory, "trust_policy", "automatic"))
     store = create_fact_store(
         getattr(memory, "backend", "local"),
         path=getattr(memory, "facts_path", None),
@@ -439,17 +474,32 @@ def load_configured_facts(config: Any) -> List[Fact]:
     )
     # This helper feeds short-lived model paths (ask, SDK, system
     # orchestrator). Keep the full list available through FactStore.list() for
-    # auditing/CLI use, but never return quarantined facts for model recall.
-    return [fact for fact in store.list() if fact.trusted_for_recall]
+    # auditing/CLI use, but never return policy-ineligible facts for recall.
+    if policy == "review_required" and not fact_store_supports_trust_metadata(store):
+        raise ValueError(
+            "memory trust_policy='review_required' requires a FactStore "
+            "that explicitly supports trust metadata"
+        )
+    return [fact for fact in store.list() if fact_is_recallable(fact, policy)]
+
+
+def fact_store_supports_trust_metadata(store: FactStore) -> bool:
+    """Read the explicitly declared class capability; legacy defaults false."""
+    return getattr(type(store), "supports_trust_metadata", False) is True
 
 
 __all__ = [
     "RECALLABLE_TRUST_TIERS",
     "TRUST_AUTO",
+    "TRUST_PENDING",
+    "TRUST_POLICIES",
     "TRUST_TRUSTED",
     "TRUST_UNTRUSTED",
     "Fact",
     "FactStore",
+    "fact_store_supports_trust_metadata",
+    "fact_is_recallable",
+    "validate_trust_policy",
     "LocalFactStore",
     "create_fact_store",
     "load_configured_facts",
