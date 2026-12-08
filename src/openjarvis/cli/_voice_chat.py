@@ -35,6 +35,124 @@ def _terminal_safe_text(value: object) -> str:
     return escape(printable)
 
 
+def _markdown_to_speech(value: object) -> str:
+    """Convert Markdown into readable text for speech synthesis."""
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt().enable("table")
+    tokens = parser.parse(str(value))
+
+    blocks: list[tuple[str, bool]] = []
+    current: list[str] = []
+
+    quote_depth = 0
+    list_depth = 0
+    table_depth = 0
+    rows: list[list[str]] = []
+    row: list[str] = []
+    cell: list[str] = []
+    in_cell = False
+
+    def inline_text(children: Any) -> str:
+        parts: list[str] = []
+        for child in children or []:
+            if child.type in ("text", "code_inline"):
+                parts.append(child.content)
+            elif child.type == "image":
+                parts.append(f"Imagen: {child.content}" if child.content else "Imagen")
+            elif child.type in ("softbreak", "hardbreak"):
+                parts.append(" ")
+        return "".join(parts)
+
+    def add_block(text: str, is_list_item: bool = False) -> None:
+        clean = " ".join(text.split())
+        if clean:
+            if quote_depth:
+                clean = "Cita: " + clean
+            blocks.append((clean, is_list_item))
+
+    for token in tokens:
+        kind = token.type
+
+        if kind in ("bullet_list_open", "ordered_list_open"):
+            list_depth += 1
+
+        elif kind in ("bullet_list_close", "ordered_list_close"):
+            list_depth = max(0, list_depth - 1)
+
+        elif kind == "blockquote_open":
+            quote_depth += 1
+
+        elif kind == "blockquote_close":
+            quote_depth = max(0, quote_depth - 1)
+
+        elif kind == "table_open":
+            table_depth += 1
+            rows = []
+
+        elif kind == "tr_open" and table_depth:
+            row = []
+
+        elif kind in ("th_open", "td_open") and table_depth:
+            cell = []
+            in_cell = True
+
+        elif kind == "inline":
+            content = inline_text(token.children)
+            if table_depth and in_cell:
+                cell.append(content)
+            else:
+                current.append(content)
+
+        elif kind in ("th_close", "td_close") and table_depth:
+            row.append("".join(cell).strip())
+            cell = []
+            in_cell = False
+
+        elif kind == "tr_close" and table_depth:
+            rows.append(row)
+            row = []
+
+        elif kind == "table_close":
+            if rows:
+                headers = rows[0]
+                for data_row in rows[1:]:
+                    pairs = []
+                    for index, value in enumerate(data_row):
+                        if not value:
+                            continue
+                        label = (
+                            headers[index]
+                            if index < len(headers) and headers[index]
+                            else f"Columna {index + 1}"
+                        )
+                        pairs.append(f"{label}: {value}")
+                    if pairs:
+                        blocks.append((", ".join(pairs), True))
+            table_depth = max(0, table_depth - 1)
+
+        elif kind in ("heading_close", "paragraph_close"):
+            add_block("".join(current), bool(list_depth))
+            current = []
+
+        elif kind in ("fence", "code_block"):
+            current = []
+            if token.content.strip():
+                blocks.append(("Se omite un bloque de código.", False))
+
+    result: list[str] = []
+    previous_list_item = False
+
+    for content, is_list_item in blocks:
+        if result:
+            separator = "\n" if is_list_item or previous_list_item else "\n\n"
+            result.append(separator)
+        result.append(content)
+        previous_list_item = is_list_item
+
+    return "".join(result)
+
+
 class VoiceSession:
     """Cache healthy speech backends for one interactive chat session."""
 
@@ -193,7 +311,8 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
             synth_kwargs: dict[str, Any] = {"output_format": "wav", "speed": speed}
             if voice_id:
                 synth_kwargs["voice_id"] = voice_id
-            result = backend.synthesize(text, **synth_kwargs)
+            speech_text = _markdown_to_speech(text)
+            result = backend.synthesize(speech_text, **synth_kwargs)
             if result.audio:
                 play_wav(result.audio, sample_rate=result.sample_rate)
             return
