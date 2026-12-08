@@ -246,9 +246,7 @@ class MemoryService:
             clean,
             source="auto",
             trust=(
-                TRUST_PENDING
-                if self._trust_policy == "review_required"
-                else TRUST_AUTO
+                TRUST_PENDING if self._trust_policy == "review_required" else TRUST_AUTO
             ),
         )
         if quarantined:

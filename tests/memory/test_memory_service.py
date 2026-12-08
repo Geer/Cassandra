@@ -308,9 +308,7 @@ def test_review_required_service_recall_view_excludes_auto_legacy_pending(tmp_pa
     store.add("legacy")
     store.add("pending", trust="pending")
     store.add("untrusted", trust="untrusted")
-    svc = MemoryService(
-        store, FakeExtractor(), trust_policy="review_required"
-    )
+    svc = MemoryService(store, FakeExtractor(), trust_policy="review_required")
 
     assert [fact.text for fact in svc.list_facts()] == ["trusted"]
     assert len(svc.list_all_facts()) == 5

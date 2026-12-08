@@ -372,8 +372,7 @@ def test_fact_policy_eligibility_matrix():
         "legacy": Fact(text="legacy", trust=""),
     }
     assert {
-        name: fact_is_recallable(fact, "automatic")
-        for name, fact in facts.items()
+        name: fact_is_recallable(fact, "automatic") for name, fact in facts.items()
     } == {
         "trusted": True,
         "auto": True,
@@ -677,9 +676,7 @@ def test_load_configured_facts_excludes_pending_facts(tmp_path):
         )
     )
 
-    assert [fact.text for fact in load_configured_facts(config)] == [
-        "approved memory"
-    ]
+    assert [fact.text for fact in load_configured_facts(config)] == ["approved memory"]
 
 
 def test_review_required_loads_only_trusted_and_does_not_migrate_legacy(tmp_path):

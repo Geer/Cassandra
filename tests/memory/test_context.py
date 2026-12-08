@@ -262,9 +262,10 @@ def test_context_fails_closed_for_fact_without_verifiable_trust():
     messages = [Message(role=Role.USER, content="What do you remember?")]
     fact_without_trust = type("UnknownFact", (), {"text": "unverified"})()
 
-    assert inject_context(
-        "remember", messages, None, facts=[fact_without_trust]
-    ) is messages
+    assert (
+        inject_context("remember", messages, None, facts=[fact_without_trust])
+        is messages
+    )
     assert "unverified" not in build_context_message([], [fact_without_trust]).content
 
 

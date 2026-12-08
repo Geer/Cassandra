@@ -112,9 +112,7 @@ class TestTomlLoading:
         self, tmp_path: Path
     ) -> None:
         toml_file = tmp_path / "config.toml"
-        toml_file.write_text(
-            '[tools.storage]\ntrust_policy = "automatic"\n'
-        )
+        toml_file.write_text('[tools.storage]\ntrust_policy = "automatic"\n')
 
         cfg = load_config(toml_file)
 
