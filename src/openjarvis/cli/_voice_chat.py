@@ -34,6 +34,7 @@ def _terminal_safe_text(value: object) -> str:
     )
     return escape(printable)
 
+
 def _markdown_to_speech(value: object) -> str:
     """Convert Markdown into readable text for speech synthesis."""
     from markdown_it import MarkdownIt
@@ -58,9 +59,7 @@ def _markdown_to_speech(value: object) -> str:
             if child.type in ("text", "code_inline"):
                 parts.append(child.content)
             elif child.type == "image":
-                parts.append(
-                    f"Imagen: {child.content}" if child.content else "Imagen"
-                )
+                parts.append(f"Imagen: {child.content}" if child.content else "Imagen")
             elif child.type in ("softbreak", "hardbreak"):
                 parts.append(" ")
         return "".join(parts)
@@ -152,6 +151,7 @@ def _markdown_to_speech(value: object) -> str:
         previous_list_item = is_list_item
 
     return "".join(result)
+
 
 class VoiceSession:
     """Cache healthy speech backends for one interactive chat session."""
