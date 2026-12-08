@@ -11,7 +11,11 @@ from dataclasses import dataclass
 
 import pytest
 
-from openjarvis.cli._voice_chat import _BACKEND_DEFAULT_VOICE, VoiceSession
+from openjarvis.cli._voice_chat import (
+    _BACKEND_DEFAULT_VOICE,
+    VoiceSession,
+    _markdown_to_speech,
+)
 
 
 @dataclass
@@ -66,6 +70,21 @@ def test_cartesia_voice_routes_back_to_cartesia_only():
 
 def test_zero_speed_is_not_silently_rewritten():
     assert _session(voice_speed=0.0).get_voice_preferences()[2] == 0.0
+
+
+def test_markdown_reply_is_converted_to_readable_speech():
+    text = _markdown_to_speech(
+        "## Saludo\n\nHola **mundo**.\n\n"
+        "| Nombre | Valor |\n| --- | --- |\n| Ada | 42 |"
+    )
+
+    assert text == "Saludo\n\nHola mundo.\nNombre: Ada, Valor: 42"
+
+
+def test_markdown_code_block_is_not_spoken_verbatim():
+    assert _markdown_to_speech("Antes\n\n```python\nprint(1)\n```\n\nDespués") == (
+        "Antes\n\nSe omite un bloque de código.\n\nDespués"
+    )
 
 
 def test_warning_emitted_once_per_backend():
